@@ -205,23 +205,41 @@ func TestGroundFlightConfirmationAfterReopen(t *testing.T) {
 		t.Fatalf("C flight proof: %v", err)
 	}
 	flight := Proof(flightRaw)
-	reply, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, flight)
+	reply, confirmed, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, flight)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if confirmed == nil {
+		t.Fatal("ground omitted confirmation evidence")
 	}
 	if _, err := invoke("verify", current, recovery, encoded, reply[:]); err != nil {
 		t.Fatalf("C rejected the ground response: %v", err)
 	}
+	snapshot := [32]byte{23}
+	flightBinding := ReleaseBinding{transcript.Transaction, transcript.Profile, transcript.Ground, transcript.Flight,
+		commitment, snapshot, exchangeDigest(encoded, flight, reply)}
+	authority, authorityKey := testSigningKey(t)
+	device, deviceKey := testSigningKey(t)
+	approval := signedApproval(t, confirmed.ReleaseBinding(snapshot), authorityKey)
+	flightStore := &releaseStore{state: FlightReleaseState{Phase: commissioning.InstalledLocked, Binding: flightBinding}, loseAck: true}
+	now := time.Unix(20, 0)
+	flightReceipt, err := ReleaseFlight(ctx, flightStore, approval, authority, device, deviceKey, now)
+	if err != nil {
+		t.Fatalf("confirmed flight could not produce a committed release receipt: %v", err)
+	}
+	if accepted, err := confirmed.VerifyFlightRelease(approval, flightReceipt, snapshot, authority, device, now); err != nil || accepted.Binding() != flightBinding {
+		t.Fatalf("ground rejected the verified flight receipt: %v", err)
+	}
 	for _, mutation := range []int{0, 16} {
 		wrong := flight
 		wrong[mutation] ^= 1
-		if got, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, wrong); got != (Proof{}) || !errors.Is(err, ErrConfirmation) {
+		if got, evidence, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, wrong); got != (Proof{}) || evidence != nil || !errors.Is(err, ErrConfirmation) {
 			t.Fatal("invalid root proof elicited a response")
 		}
 	}
 	replayed := transcript
 	replayed.GroundChallenge = NewChallenge()
-	if _, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, replayed, flight); !errors.Is(err, ErrConfirmation) {
+	if _, _, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, replayed, flight); !errors.Is(err, ErrConfirmation) {
 		t.Fatal("old flight proof accepted for a fresh challenge")
 	}
 	if _, err := invoke("verify", current, recovery, encoded, flight[:]); err == nil {
@@ -229,7 +247,7 @@ func TestGroundFlightConfirmationAfterReopen(t *testing.T) {
 	}
 	assertRejected := func(candidate GroundResponder, expected Transcript) {
 		t.Helper()
-		if reply, err := candidate.Respond(ctx, profile.TenantID, anchorRecord, install, expected, flight); reply != (Proof{}) || !errors.Is(err, ErrConfirmation) {
+		if reply, evidence, err := candidate.Respond(ctx, profile.TenantID, anchorRecord, install, expected, flight); reply != (Proof{}) || evidence != nil || !errors.Is(err, ErrConfirmation) {
 			t.Fatal("invalid local state returned a proof")
 		}
 	}
@@ -258,7 +276,7 @@ func TestGroundFlightConfirmationAfterReopen(t *testing.T) {
 	invalid.Stage = testStage(wrongVersion)
 	assertRejected(invalid, transcript)
 	ground.TPM = testAnchor([32]byte{9})
-	if _, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, flight); !errors.Is(err, ErrConfirmation) {
+	if _, _, err := ground.Respond(ctx, profile.TenantID, anchorRecord, install, transcript, flight); !errors.Is(err, ErrConfirmation) {
 		t.Fatal("unbound installation proved possession")
 	}
 	if _, err := store.ReadMissionProfileDigest(ctx, profile.TenantID); !errors.Is(err, ccsds.ErrAssociationNotFound) {
