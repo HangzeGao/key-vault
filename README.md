@@ -20,6 +20,7 @@ The software downlink core encrypts exactly 880 bytes with AES-256-ECB in flight
 - [Access-control test design](docs/ACCESS_CONTROL_TEST_DESIGN.md)
 - [CCSDS link security contract](docs/CCSDS_LINK_SECURITY.md)
 - [TC ground/flight architecture](docs/TC_GROUND_FLIGHT_ARCHITECTURE.md)
+- [17H 星务遥控接入设计](docs/TC_FLIGHT_INTEGRATION_DESIGN.md)
 - [Cryptographic test design](docs/CRYPTOGRAPHIC_TEST_DESIGN.md)
 - [Software downlink data-field contract](docs/SOFTWARE_DOWNLINK.md)
 - [Mission Security Profile](examples/mission-security-profile.example.yaml)
