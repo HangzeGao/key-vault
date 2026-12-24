@@ -6,12 +6,12 @@
 
 | 星务接入项 | 接入约定 |
 | --- | --- |
-| 上电与初始化 | 调用 `tcsec_init`，注册回调并由模块加载持久化配置。收到 `TCSEC_OK` 后开放 TC 接收。 |
-| 逐帧接收 | 每帧调用 `tcsec_receive`。普通帧仅在返回 `TCSEC_OK` 或 `TCSEC_EPOCH_PROMOTED` 后交付业务校验。Recovery 成功只产生管理事件。 |
+| 上电与初始化 | 调用 `tcsec_init`，注册回调并由模块加载持久化配置。初始化成功且满足星务业务放行条件后开放 TC 接收。 |
+| 逐帧接收 | Current、Next 和 Recovery 共用 `tcsec_receive`。先判断返回码，再读取对应的 `result` 字段。普通明文经星务业务校验后入队，Recovery 成功时上报管理事件。 |
 | 存储与计时 | 板级集成人员提供回调。密码模块在初始化和复位时加载状态，在收帧时同步提交状态。 |
 | 运行与复位 | 按需读取运行诊断。需要重载时，在帧间调用 `tcsec_reset`。模块与星务计算机保持相同运行生命周期。 |
 
-本手册覆盖星务侧遥控（TC）接收、恢复通道换根准备、状态持久化和运行诊断。函数声明和结构定义以对应头文件为准。
+当前星载 C 接口为 v1 草案。使用同一构建交付的 `tc_security.h` 和静态库重新编译调用方。首次装星按附录 A 验收，已放行设备按第 1.5 节启动。
 
 ### 术语
 
@@ -86,7 +86,7 @@ tcsec_status_t tcsec_reset(tcsec_context_t *context);
 
 自有持久化服务须能在掉电或提交结果不确定后恢复可信状态。密码模块提供逻辑状态和变化记录，星务决定存储格式、介质和读写方式。
 
-完整持久格式须绑定接口版本 5，加载时拒绝缺失预算字段的记录。首次装星由星务的受控工序灌装并验证初始安全状态。星务保存可信的首装完成记录，再开放 TC 接收。运行期发现状态缺失、损坏或回退时保持停收，交由授权恢复流程处理。首装职责和判定流程见附录 A。
+完整持久格式须绑定当前 `tcsec_config_t` 的字段合同，加载时拒绝缺失预算字段的记录。首次装星由星务的受控工序灌装并验证初始安全状态。星务保存可信的首装完成记录，再开放 TC 接收。运行期发现状态缺失、损坏或回退时保持停收，交由授权恢复流程处理。首装职责和判定流程见附录 A。
 
 ### 1.2 加载状态回调 load_state
 
@@ -304,13 +304,31 @@ static uint64_t flight_time_us(void *service)
 
 ### 1.5 回调注册与星务调用示例
 
+#### 初始化返回值
+
+上电先关闭 TC 接收入口，用零初始化的上下文调用 `tcsec_init()`。模块依次检查必需回调、执行自检、读取并核验安全快照、派生工作密钥。星务保存这次调用的直接返回值用于诊断。只有返回 `TCSEC_OK`（0）且满足星务业务放行条件，才开放 TC 接收入口。
+
+| `tcsec_init()` 返回值 | 含义和星务处理 |
+| --- | --- |
+| `TCSEC_OK`（0） | 模块已就绪。确认星务业务放行条件后开放收帧。 |
+| `TCSEC_MISSING_CALLBACK` / `TCSEC_INVALID_ARGUMENT` | 检查上下文、回调表以及 `load_state` 和 `commit_state` 的注册。 |
+| `TCSEC_STORAGE_NOT_COMMISSIONED` | 设备还没完成授权首装。保持 TC 入口关闭，按附录 A 处理。 |
+| `TCSEC_STORAGE_UNAVAILABLE` / `TCSEC_STORAGE_NO_QUORUM` / `TCSEC_PERSISTENCE_FAILED` | 存储不可用、有效副本不足或持久状态加载失败。检查存储服务及提交锚。 |
+| `TCSEC_STORAGE_ROLLBACK_DETECTED` / `TCSEC_STATE_INTEGRITY_FAILED` | 检测到持久记录回退或安全状态完整性异常。按故障流程核查可信记录和模块状态。 |
+| `TCSEC_INVALID_CONFIGURATION` / `TCSEC_CALLBACK_RESULT_INVALID` | 快照配置不符合约定，或加载回调返回了未约定的状态。检查 `load_state` 的出参和返回值。 |
+| `TCSEC_SELF_TEST_FAILED` / `TCSEC_KEY_DERIVATION_FAILED` | 自检或派生失败。保持入口关闭并上报。自检失败会锁定实例。 |
+| `TCSEC_ALREADY_INITIALIZED` | 同一实例已经初始化。检查重复调用。确需重载时使用本节的故障复位流程。 |
+
+`tcsec_result_t` 用于收帧结果。`tcsec_get_runtime_status()` 返回 `TCSEC_OK` 时，查询成功，运行情况接着看 `tcsec_runtime_status_t`。`commit_state` 的 `TCSEC_COMMIT_NEW` 属于存储回调返回值，表示写入已确认。
+
 #### 注册与启动
 
-前面三段回调实现与本节示例可放在同一 C 源文件中。星务提供的 `service` 须在本次计算机运行期间持续有效。启动示例用于已完成首装验收并获准运行的设备。首装验收期间，星务在维护模式下调用初始化和状态查询，TC 入口保持关闭。
+本节 `flight_*` 函数由星务适配层提供，`service` 须在本次计算机运行期间持续有效。在 `Project3_3883` 中，可在遥控任务启动的 `tc_module_init()` 接入初始化。首装验收期间，星务在维护模式下调用初始化和状态查询，TC 入口保持关闭。
 
 ```c
 /* 控制星务侧 TC 入口。调用方负责串行化。 */
 void flight_set_tc_ingress(bool enabled);
+bool flight_tc_is_authorized(void);
 
 static tcsec_context_t tc_context;
 
@@ -324,36 +342,37 @@ static tcsec_status_t start_tc(void *service)
         .user_context = service,
     };
 
-    /* 仅在启动时调用，关闭入口直至初始化成功。 */
+    /* 仅在启动时调用，按初始化结果和放行状态开放入口。 */
     flight_set_tc_ingress(false);
     const tcsec_status_t status = tcsec_init(&tc_context, &callbacks);
-    if (status == TCSEC_OK) flight_set_tc_ingress(true);
+    if (status == TCSEC_OK && flight_tc_is_authorized())
+        flight_set_tc_ingress(true);
     return status;
 }
 ```
 
 #### 串行收帧
 
-以下函数由同一星务任务串行调用。普通明文仅在收到普通帧成功或安全关联切换成功时交给星务业务校验，明文指针仅在同步调用期间有效。恢复通道成功只上报管理事件。
+仅在入口开放时，由同一星务任务串行传入完整 CCSDS TC 密帧及实际长度。`Project3_3883` 可在 `tc_module_get_tc_pkg()` 接入密帧，普通明文按任务定义映射为指令包，业务去重和 `tc_pkg_check()` 校验通过后由 `put_tc_msg()` 入队。异步处理须先复制有效数据。故障事件的 `result` 为 `NULL`，星务保存首次故障码。
 
 ```c
-/* 同步读取明文，执行业务校验后再决定是否派发。 */
 void flight_check_command(const uint8_t *data, size_t length);
-void flight_report_root_event(tcsec_status_t status);
+void flight_report_tc_event(tcsec_status_t status, const tcsec_result_t *result);
 
 static tcsec_status_t on_tc_frame(const uint8_t *frame, size_t length)
 {
-    /* 示例为串行收帧，使用静态缓冲区避免占用任务栈。 */
     static uint8_t plaintext[TCSEC_MAX_FRAME_LENGTH];
     tcsec_result_t result;
     const tcsec_status_t status = tcsec_receive(
         &tc_context, frame, length, plaintext, sizeof(plaintext), &result);
 
     if (status == TCSEC_OK || status == TCSEC_EPOCH_PROMOTED) {
+        if (status == TCSEC_EPOCH_PROMOTED)
+            flight_report_tc_event(status, &result);
         flight_check_command(plaintext, result.plaintext_length);
     } else if (status == TCSEC_ROOT_PREPARED ||
                status == TCSEC_ROOT_ALREADY_PREPARED) {
-        flight_report_root_event(status);
+        flight_report_tc_event(status, &result);
     } else if (status == TCSEC_PERSISTENCE_FAILED ||
                status == TCSEC_STORAGE_COMMIT_UNCERTAIN ||
                status == TCSEC_RECEPTION_PAUSED ||
@@ -362,8 +381,8 @@ static tcsec_status_t on_tc_frame(const uint8_t *frame, size_t length)
                status == TCSEC_STATE_INTEGRITY_FAILED ||
                status == TCSEC_SELF_TEST_FAILED) {
         flight_set_tc_ingress(false);
+        flight_report_tc_event(status, NULL);
     }
-    /* 业务处理已同步返回，及时清除含明文的星务缓冲区。 */
     volatile uint8_t *wipe = plaintext;
     for (size_t i = 0; i < sizeof(plaintext); ++i) wipe[i] = 0;
     return status;
@@ -372,14 +391,15 @@ static tcsec_status_t on_tc_frame(const uint8_t *frame, size_t length)
 
 #### 故障复位
 
-持久化故障发生后，确认存储服务恢复可用，再由星务调度复位。复位沿用已注册的回调。自检锁定和上下文完整性故障按星务故障处置流程处理。运行中的对象由模块维护，星务不直接修改。
+收到 `TCSEC_STORAGE_COMMIT_UNCERTAIN` 时关闭入口并记录首次故障码。由星务存储服务核验可信快照后，在两帧之间调用 `tcsec_reset()`。重载沿用已注册的回调。若重放记录已经提交，原密帧重发会被拒绝。指令是否执行须核对星务业务记录。自检锁定和上下文完整性故障按星务故障处置流程处理。
 
 ```c
 static tcsec_status_t reload_tc(void)
 {
     flight_set_tc_ingress(false);
     const tcsec_status_t status = tcsec_reset(&tc_context);
-    if (status == TCSEC_OK) flight_set_tc_ingress(true);
+    if (status == TCSEC_OK && flight_tc_is_authorized())
+        flight_set_tc_ingress(true);
     return status;
 }
 
@@ -527,7 +547,7 @@ Current、Next 和 Recovery 分别使用 64 帧重放窗口。窗口内已接收
 | 第一个副本或第二个副本尚未写完 | 提交锚未变，旧状态有效。 | 忽略无完整标记的候选，恢复旧状态后修复副本。 |
 | 三份候选已核验，提交锚尚未推进 | 提交锚仍指向旧状态。 | 新记录保持未提交，不能只因三份一致就启用。 |
 | 提交锚原子更新期间 | 平台必须只返回完整旧锚或新锚。 | 锚不可确认则停收。不能从副本数量猜测事务结果。 |
-| 锚已推进，回调尚未返回或确认丢失 | 新状态已提交。 | 预算提交只消费验证额度；重放或提升提交才消费本帧 IV。重载时区分提交种类。相同密帧重传被重放检查拒绝。 |
+| 锚已推进，回调尚未返回或确认丢失 | 新状态已提交。 | 仅预留预算时，IV 仍未进入重放窗口。重放窗口、提升或换根准备已提交时，相应 IV 已消费。重载后按提交种类核对。 |
 | 回调返回后，运行内存尚未发布 | 新状态已提交。 | 初始化从新状态重新派生密钥，无需恢复旧运行内存。 |
 | 明文已返回，业务校验或派发尚未完成 | 安全状态已提交，业务可能尚未执行。 | 星务通过业务事务号和执行记录核对结果。密码模块不能重放已消费帧。 |
 | 业务执行中或业务应答丢失 | 安全状态已提交，外部动作结果可能不确定。 | 星务执行业务恢复和幂等检查，地面先查询结果再决定补发。 |
@@ -568,6 +588,10 @@ tcsec_status_t tcsec_get_runtime_status(const tcsec_context_t *context,
 
 自检在加载配置之前失败时，诊断中的 SPI、代次、根版本和摘要可能为零，不能将其当作有效关联状态。初始化或加载失败的原始状态码由星务调用任务保存。
 
+`tcsec_get_runtime_status()` 返回 `TCSEC_OK` 时，`pending_root_present` 为 1 表示当前有已提交的待生效根。`pending_root_version` 是该根的版本，`pending_transaction_id` 是对应的 64 位换根事务号。星务可将两项编入任务定义的管理遥测，用于同地面待确认事务核对。`pending_root_present` 为 0 时两项均为零，包括 Next 提升清除 Pending 之后。`root_version` 仍表示当前生效的根版本。
+
+**停收时先核验持久状态。** 提交确认丢失后，运行诊断可能仍是提交前的值。此时保存首次错误码，待可信快照重载成功后重新查询。地面 v2 状态观察只接收 Pending 标志，版本和事务号由任务管理事件承载。
+
 板级集成未启用时钟时，最近耗时、最大耗时、超限次数和时钟异常次数均为零。星务按板级配置将这些字段解释为未测量。120 ms 用于诊断计数，密码处理的目标执行时间预算由星务调度另行分配。
 
 | TC 错误码 | 直白含义与定位 | 星务处理 |
@@ -606,7 +630,7 @@ tcsec_status_t tcsec_get_runtime_status(const tcsec_context_t *context,
 
 ## 5. 推荐接入顺序
 
-1. 星务使用零初始化的上下文和板级集成提供的回调调用 `tcsec_init`，返回 `TCSEC_OK` 后开放接收。
+1. 星务使用零初始化的上下文和板级集成提供的回调调用 `tcsec_init`。初始化成功且满足业务放行条件后开放接收。
 2. 每帧调用 `tcsec_receive`。按第 2 节处理返回状态。持久化失败时按第 3 节恢复。
 3. 按需调用 `tcsec_get_runtime_status` 读取诊断状态。重载配置时在帧间调用 `tcsec_reset`。
 4. 遇到停收错误时关闭入口，修复存储并重载。计算机重启后重新初始化，保持持久状态连续。
@@ -890,7 +914,22 @@ sequenceDiagram
 | A-I01 至 A-I07 | `go test ./internal/commissioning/... ./internal/securitystate ./internal/tpm/provider` 覆盖生命周期、设备绑定、暂存锚、双向确认和放行证据的相应软件场景。在配置了 TPM 模拟器和 C 编译器的 Linux 环境执行。 | 保留实际设备的关测、物理掉电、人员权限、设备签名和放行记录，以及 `17H` 任务首帧证据。 |
 | A-R01 至 A-R07 | `bash scripts/tc_process_gate.sh` 验证真实地面 HTTP 与星载 C 的进程闭环。`make -C embedded/tc_security test` 验证三副本和提交锚逻辑模型。完整 `make release-gate` 汇总软件验收。 | 按 A.6 逐项在目标硬件执行故障注入，留存实际擦写、读回、掉电点和恢复结果。业务去重和正式 Next 规则纳入整星验收。 |
 
+上述原帧重放仅用于受控验收。17H 正式发送链路禁止重发原密帧。回执未知时，按业务事务号核对入队与执行记录。获准重试后，由地面保留原 TC 帧序列号并重新保护明帧。
+
 软件与实机结果分别登记。实机用例填入实测结果和证据编号后再签署。发生错误开放收发、状态回退、计数空间重用、密钥泄露或未确认提交即交付明文时，判定该项失败并保持对应业务入口关闭。测试分层与既有场景清单见[端到端测试设计](TC_END_TO_END_TEST_DESIGN.md)和[统一测试设计](CRYPTOGRAPHIC_TEST_DESIGN.md)。
+
+### A.8 主机联调入口
+
+在 `Project3_3883` 根目录执行下表命令。运行和首装示例位于 `usr/src/tc_module/tc_security/examples/`，主机用例从同级 `tests/` 直接调用示例。内置向量使用测试标识，17H 实际联试使用 `0x017`。
+
+| 命令 | 核对结果 |
+| --- | --- |
+| `.\make.exe tc-security-normal-cases` | 首装、模拟冷启动、双路确认、Current、Recovery、Next 提升。查看 Pending 版本和事务号，提升后两项归零。 |
+| `.\make.exe tc-security-exception-cases` | 缺回调、未授权、存储中断和确认丢失时保持停收。重载后核对已扣预算和重放窗口。 |
+| `.\make.exe tc-security-demo` | 组合运行正常与异常用例，覆盖默认拒绝 Next 和测试规则允许提升。 |
+| `.\make.exe tc-security-lifecycle-demo` | 从未装星到模拟退役，验证故障恢复及退役后拒绝重新启用。 |
+
+主机示例用 RAM 模拟持久存储。实机安装成功后须实际断电，重新上电后核验同一事务。只有可信记录明确指示待首次放行时才执行双路确认。放行读回失败或运行期故障时保持停收，核验可信记录后重载。实机按 A.6 单独验收。
 
 ## 评审待确认事项
 
@@ -1043,7 +1082,7 @@ commit_state(service, change)
 extern "C" {
 #endif
 
-#define TCSEC_INTERFACE_VERSION 5u
+#define TCSEC_INTERFACE_VERSION 1u
 #define TCSEC_MAX_FRAME_LENGTH 1024u
 #define TCSEC_ROOT_KEY_LENGTH 16u
 #define TCSEC_NONCE_PREFIX_LENGTH 6u
@@ -1221,6 +1260,9 @@ typedef struct {
     uint32_t security_epoch;
     uint32_t root_version;
     uint8_t pending_root_present;
+    /* Both fields are zero when no authenticated Pending root is installed. */
+    uint32_t pending_root_version;
+    uint64_t pending_transaction_id;
     uint32_t current_auth_used;
     uint32_t next_auth_used;
     uint8_t reception_paused;

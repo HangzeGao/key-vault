@@ -467,6 +467,30 @@ func TestFrameSecurityPropagatesCoreAndBindingFailures(t *testing.T) {
 	}
 }
 
+func TestTCProtectionResult(t *testing.T) {
+	for _, n := range []int{16, 1011} {
+		plain := plainTCFrame(t, make([]byte, n))
+		protected := plainTCFrame(t, make([]byte, n+TCSecurityHeaderLength))
+		if err := ValidateTCProtectionResult(plain, protected); err != nil {
+			t.Fatal(err)
+		}
+		for _, change := range []struct {
+			offset int
+			mask   byte
+		}{{1, 1}, {2, 4}, {4, 1}, {5, 0xc0}} {
+			changed := bytes.Clone(protected[:len(protected)-TCFECFLength])
+			changed[change.offset] ^= change.mask
+			if ValidateTCProtectionResult(plain, appendTCFECF(changed)) == nil {
+				t.Fatalf("accepted changed field at %d", change.offset)
+			}
+		}
+		protected[len(protected)-1] ^= 1
+		if ValidateTCProtectionResult(plain, protected) == nil || ValidateTCProtectionResult(plain, plain) == nil {
+			t.Fatal("accepted corrupt or wrong-sized response")
+		}
+	}
+}
+
 func TestTCFrameValidationBoundaries(t *testing.T) {
 	if _, err := assembleTCFrame(nil, []byte{1}, TCMaxFrameLength); !errors.Is(err, ErrFrameInvalid) {
 		t.Fatalf("invalid assembly error = %v", err)

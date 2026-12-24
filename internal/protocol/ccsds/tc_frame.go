@@ -1,6 +1,7 @@
 package ccsds
 
 import (
+	"bytes"
 	"encoding/binary"
 )
 
@@ -31,13 +32,33 @@ func validateTCFrame(frame []byte) error {
 	return nil
 }
 
-func splitPlainTCFrame(frame []byte, maxFrameLength int) (primaryHeader, data []byte, err error) {
-	if validateTCFrame(frame) != nil || len(frame)+TCSecurityHeaderLength > TCMaxFrameLength ||
-		len(frame)+TCSecurityHeaderLength > maxFrameLength {
-		return nil, nil, ErrFrameInvalid
+// ValidatePlainTCFrame checks the complete ordinary frame before requesting an IV.
+func ValidatePlainTCFrame(frame []byte) error {
+	if len(frame) < TCPrimaryHeaderLength+16+TCFECFLength ||
+		len(frame) > TCMaxFrameLength-TCSecurityHeaderLength {
+		return ErrFrameInvalid
 	}
-	dataLength := len(frame) - TCPrimaryHeaderLength - TCFECFLength
-	if dataLength < 16 {
+	return validateTCFrame(frame)
+}
+
+// ValidateTCProtectionResult checks framing and request correlation only.
+// Authentication of the protected payload belongs to the flight receiver.
+func ValidateTCProtectionResult(plain, protected []byte) error {
+	if ValidatePlainTCFrame(plain) != nil || len(protected) != len(plain)+TCSecurityHeaderLength ||
+		validateTCFrame(protected) != nil || protected[TCPrimaryHeaderLength]>>6 == 3 {
+		return ErrFrameInvalid
+	}
+	var expected [TCPrimaryHeaderLength]byte
+	copy(expected[:], plain)
+	setTCFrameLength(expected[:], len(protected))
+	if !bytes.Equal(expected[:], protected[:TCPrimaryHeaderLength]) {
+		return ErrFrameInvalid
+	}
+	return nil
+}
+
+func splitPlainTCFrame(frame []byte, maxFrameLength int) (primaryHeader, data []byte, err error) {
+	if ValidatePlainTCFrame(frame) != nil || len(frame)+TCSecurityHeaderLength > maxFrameLength {
 		return nil, nil, ErrFrameInvalid
 	}
 	return append([]byte(nil), frame[:TCPrimaryHeaderLength]...),

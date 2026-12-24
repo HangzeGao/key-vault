@@ -4,7 +4,7 @@
 
 本手册面向测控软件、遥测适配软件和地面集成人员，说明普通遥控加密、星载密码状态上报、只读诊断及受控换根的实际接入方式。地面密码服务接收完整 TC 明帧，返回可直接交给测控链路发送的完整密帧。测控调用方不选择密钥、SPI、IV 或安全代次。
 
-本手册与星务端接口手册使用同一遥控合同。普通遥控采用 SM4-GCM 和 4 字节标签；恢复通道换根准备采用独立工作密钥的 SM4-GCM 和 16 字节标签。AES 下行不在本手册范围内。地面状态格式为 schema 5，任务清单格式为版本 3，星载状态上报格式为版本 2；星载公开接口版本为 5。
+本手册与星务端接口手册使用同一遥控合同。普通遥控采用 SM4-GCM 和 4 字节标签；恢复通道换根准备采用独立工作密钥的 SM4-GCM 和 16 字节标签。AES 下行不在本手册范围内。地面状态格式为 schema 5，任务清单格式为版本 3，星载状态上报格式为版本 2。星载公开 C 接口当前为 v1 草案。
 
 | 接入项 | 实际入口与责任 |
 | --- | --- |
@@ -34,7 +34,7 @@
 
 | 层次 | 负责内容 |
 | --- | --- |
-| 测控调用方 | 产生合法完整 TC 明帧、保留帧序列号、提交加密请求、发送返回密帧、管理链路重传。 |
+| 测控调用方 | 产生合法完整 TC 明帧、保留帧序列号、提交加密请求、发送返回密帧、登记发送意图并核对回执。 |
 | 地面密码服务 | 选择 Current，分配并持久化 IV，读取受控根、派生工作材料、加密、插入安全域并重算 FECF。 |
 | 遥测适配方 | 解读任务遥测，将星载诊断字段映射为状态上报对象，维护来源与采样新鲜度。 |
 | 受控运维方 | 首装、配置核对、换根准备、地面切换、数据库恢复和异常处置。 |
@@ -105,64 +105,31 @@ sequenceDiagram
 
 ### 接入示例
 
-下面是可独立使用的 Python 标准库客户端。输入文件为测控方已经生成的完整二进制明帧；输出文件为完整密帧。示例不制造任务指令，不自动重试，不输出凭据、明文或密帧内容。环境变量 TC_BASE_URL 和 TC_DATA_TOKEN 由部署环境提供。输出文件应交给测控链路，不应自动解释为已发送。
+在仓库根目录运行 [Go 客户端](../examples/tc-protect-client/main.go)。将示例地址和文件路径替换为部署值。输入是一帧完整的二进制明帧，输出须使用新文件名。令牌从受保护文件读取，禁止写入命令行或日志。
 
-```python
-import base64
-import json
-import os
-import pathlib
-import urllib.error
-import urllib.request
-
-
-def protect_frame(clear_frame):
-    # 由部署配置提供地址及凭据，不将令牌写入源代码。
-    origin = os.environ["TC_BASE_URL"].rstrip("/")
-    token = os.environ["TC_DATA_TOKEN"].strip()
-    body = json.dumps({
-        "frame": base64.b64encode(clear_frame).decode("ascii")
-    }).encode("utf-8")
-    request = urllib.request.Request(
-        origin + "/api/v1/tc:protect", data=body,
-        headers={"Authorization": "Bearer " + token,
-                 "Content-Type": "application/json"},
-        method="POST")
-    try:
-        # 超时表示结果未知，不在此处自动重发逻辑指令。
-        with urllib.request.urlopen(request, timeout=10) as response:
-            if response.status != 200:
-                raise RuntimeError("unexpected HTTP status")
-            result = json.load(response)
-    except urllib.error.HTTPError as error:
-        # 记录 HTTP 状态即可；错误正文需按脱敏规则处理。
-        raise RuntimeError("TC protect HTTP " + str(error.code)) from None
-    # 标准 Base64 严格解码；检查保护后的长度合同。
-    protected = base64.b64decode(result["protected_frame"], validate=True)
-    if len(protected) != len(clear_frame) + 6 or len(protected) > 1024:
-        raise RuntimeError("invalid protected frame length")
-    return protected
-
-
-if __name__ == "__main__":
-    # 两个文件名仅为本地调用示例，路径由接入方选择。
-    clear = pathlib.Path("command.clear.tc").read_bytes()
-    protected = protect_frame(clear)
-    # 独占创建，防止覆盖尚未发送的密帧。
-    with open("command.protected.tc", "xb") as output:
-        output.write(protected)
+```sh
+go run ./examples/tc-protect-client \
+  --addr https://192.0.2.10:8444 \
+  --ca-file /etc/measurement/key-vault-server.crt \
+  --token-file /run/measurement/data.token \
+  --frame-file tc-frame.bin \
+  --output-file tc-protected-frame.bin
 ```
+
+客户端在发请求前检查输出路径冲突、输入长度和 FECF。它通过 TLS 1.3 直连数据面，校验服务端证书，拒绝重定向。收到 HTTP 200 后，确认响应只有一个 `protected_frame` 字段，严格解码标准 Base64，核对长度增量、主导头、普通选择值和 FECF，再独占创建输出文件。星上密码模块负责验证标签。
+
+命令成功仅表示密帧已保存。测控软件交付链路前登记发送意图，分别记录链路结果、星上入队和业务执行结果。若请求已经发出，超时、响应校验失败或写文件失败都可能消耗 IV。
 
 ### 重试与重放边界
 
-重复调用本接口会分配新的 IV，即使明帧完全相同也不是同一次请求的幂等查询。当前没有 Idempotency-Key 合同，也没有“按请求号找回上一密帧”的接口。
+**17H 禁止重发原密帧。** 每次保护都会申请新的 IV。接口不支持按请求号找回密帧。发送队列、链路层和服务重启后的恢复流程都须遵守同一规则。
 
 | 情况 | 处置 |
 | --- | --- |
 | 请求前已知校验失败 | 修复明帧再提交；不要自行补安全域。 |
-| HTTP 超时或响应丢失 | 可能已经分配 IV 或生成密帧。先按任务流程核对；再次保护将使用新 IV。 |
-| 密帧已发送但回执未知 | 区分链路接收确认与业务执行确认，按测控流程重传，不以密码服务成功代替确认。 |
-| 再保护同一逻辑帧 | 保持原 TC 帧序列号，由 FARM/COP-1 或等价机制阻止业务重复交付。IV 重放检查不能替代业务去重。 |
+| HTTP 超时或响应丢失 | 保存请求和业务事务记录，先核对处理结果，禁止自动重试。 |
+| 密帧已发送但回执未知 | 先按业务事务号核对安全接收、入队和执行记录。结果不明时保持待核对。 |
+| 再保护同一逻辑帧 | 获准后保留原 TC 帧序列号，重新保护同一明帧。星务用 FARM/COP-1 或等价机制去重，业务执行按事务号核对。 |
 | 延迟旧关联密帧 | Next 提升后旧 SPI 退役，旧帧可能被拒绝，发送调度须管理在途帧。 |
 
 ## 3 星载密码状态上报接口
@@ -186,6 +153,8 @@ if __name__ == "__main__":
 | last_receive_us、max_receive_us | uint64，最近及最大收帧耗时，微秒。未注册计时回调时为零。 |
 | cycle_limit_exceeded_count | uint64，超过 120 ms 诊断阈值的次数。 |
 | clock_anomaly_count | uint64，计时异常次数。 |
+
+v2 只上报 `pending_root_present`。星载 C 接口的 `pending_root_version` 和 `pending_transaction_id` 走任务管理事件，保留完整的 64 位事务号，禁止追加到本请求。仅凭 Pending 标志无法确认是哪一笔换根。提交结果不确定时，先等星务重载可信快照，再核对版本和事务。
 
 所有上述字段均应由适配方明确提供，数值字段在 JSON 中使用十进制整数。JavaScript 等客户端处理 uint64 时须避免超过安全整数范围后的精度丢失；不得将数字字段擅自改成字符串。接口不接收根、工作密钥、Nonce 前缀、重放位图或 last_status。
 
@@ -620,7 +589,7 @@ type CounterSnapshot struct {
 
 ## 附录 C 版本核对与待集成事项
 
-本手册对应星载接口版本 5、地面状态 schema 5 与版本 2 的 GCM 帧合同。普通遥控与状态 HTTP 路由、运维快照、受控制备及激活 CLI 均按当前代码核对。后续接口变化需同步正文、字段原文及 Word，不得保留已失效的接入示例。
+本手册对应星载 C 接口 v1 草案、地面状态 schema 5 与版本 2 的 GCM 帧合同。普通遥控与状态 HTTP 路由、运维快照、受控制备及激活 CLI 均按当前代码核对。后续接口变化需同步正文、字段原文及 Word，不得保留已失效的接入示例。
 
 | 项目 | 当前边界 |
 | --- | --- |

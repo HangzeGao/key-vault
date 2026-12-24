@@ -2,12 +2,21 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 int main(int argc, char **argv) {
     uint8_t roots[32];
     uint8_t transcript[TCSEC_CONFIRM_TRANSCRIPT_LENGTH];
     uint8_t proof[TCSEC_CONFIRM_PROOF_LENGTH];
     int result;
+#ifdef _WIN32
+    /* Challenges and proofs are binary, including CR/LF and Ctrl-Z. */
+    if (_setmode(_fileno(stdin), _O_BINARY) < 0 ||
+        _setmode(_fileno(stdout), _O_BINARY) < 0) return 2;
+#endif
     if (argc != 2 || fread(roots, 1u, sizeof(roots), stdin) != sizeof(roots) ||
         fread(transcript, 1u, sizeof(transcript), stdin) != sizeof(transcript)) return 2;
     if (strcmp(argv[1], "prove") == 0) {

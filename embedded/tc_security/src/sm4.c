@@ -22,6 +22,10 @@ void tcsec_sm4_armv7_neon_decrypt(const uint8_t input[16], uint8_t output[16],
                                   const uint32_t round_keys[32]);
 #endif
 
+/* Only the ARMv7 assembly object needs an external reference to the table. */
+#if !defined(TCSEC_HAVE_ARMV7_NEON_ASM)
+static
+#endif
 const uint8_t tcsec_sm4_sbox[256] = {
     0xd6,0x90,0xe9,0xfe,0xcc,0xe1,0x3d,0xb7,0x16,0xb6,0x14,0xc2,0x28,0xfb,0x2c,0x05,
     0x2b,0x67,0x9a,0x76,0x2a,0xbe,0x04,0xc3,0xaa,0x44,0x13,0x26,0x49,0x86,0x06,0x99,
@@ -204,7 +208,7 @@ const char *tcsec_sm4_backend_name(const tcsec_sm4_key_t *context) {
 }
 
 uint8_t tcsec_sm4_backend_id(const tcsec_sm4_key_t *context) {
-    if (context == NULL || context->backend_inverse != (uint8_t)~context->backend)
+    if (context == NULL || (context->backend_inverse ^ context->backend) != UINT8_MAX)
         return UINT8_MAX;
     return context->backend;
 }

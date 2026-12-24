@@ -5,7 +5,52 @@
 #undef main
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
+
+static int sync_file(FILE *file) {
+    if (fflush(file) != 0) return 0;
+#ifdef _WIN32
+    return _commit(_fileno(file)) == 0;
+#else
+    return fsync(fileno(file)) == 0;
+#endif
+}
+
+/* Publish only a fully flushed candidate in the same directory. */
+static tcsec_commit_result_t publish_candidate(const char *temporary, const char *path) {
+#ifdef _WIN32
+    /* A reader without FILE_SHARE_DELETE can briefly prevent replacement.
+     * Retry only the same flushed file, never the reservation or command. */
+    for (unsigned attempt = 0; ; ++attempt) {
+        if (MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            break;
+        DWORD error = GetLastError();
+        if (attempt == 5u || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) {
+            fprintf(stderr, "test snapshot replacement failed (%lu)\n", (unsigned long)error);
+            return TCSEC_COMMIT_UNCERTAIN;
+        }
+        Sleep(1u << attempt);
+    }
+#else
+    char directory[4096];
+    if (snprintf(directory, sizeof(directory), "%s", path) >= (int)sizeof(directory) ||
+        rename(temporary, path) != 0) return TCSEC_COMMIT_PERSISTENCE_FAILED;
+    char *slash = strrchr(directory, '/');
+    if (slash == NULL) return TCSEC_COMMIT_UNCERTAIN;
+    *slash = '\0';
+    int fd = open(directory, O_RDONLY);
+    if (fd < 0) return TCSEC_COMMIT_UNCERTAIN;
+    int flushed = fsync(fd) == 0;
+    close(fd);
+    if (!flushed) return TCSEC_COMMIT_UNCERTAIN;
+#endif
+    return TCSEC_COMMIT_NEW;
+}
 
 typedef struct {
     tcsec_config_t config;
@@ -37,9 +82,9 @@ static tcsec_commit_result_t disk_commit(void *user, const tcsec_commit_t *chang
     storage_fixture_t candidate = {0};
     disk_record_t record = {0};
     tcsec_commit_result_t result = TCSEC_COMMIT_PERSISTENCE_FAILED;
-    char temporary[4096], directory[4096], *slash;
+    char temporary[4096];
     FILE *file;
-    int written, directory_fd, partial;
+    int written, partial;
     const char *fault = store->fault;
     int quota = change->kind == TCSEC_COMMIT_AUTH_BUDGET;
     if (quota)
@@ -62,8 +107,7 @@ static tcsec_commit_result_t disk_commit(void *user, const tcsec_commit_t *chang
     }
     record.config = candidate.saved;
     record.checksum = model_checksum(&record.config);
-    if (snprintf(temporary, sizeof(temporary), "%s.candidate", store->path) >= (int)sizeof(temporary) ||
-        snprintf(directory, sizeof(directory), "%s", store->path) >= (int)sizeof(directory)) {
+    if (snprintf(temporary, sizeof(temporary), "%s.candidate", store->path) >= (int)sizeof(temporary)) {
         result = TCSEC_COMMIT_REJECTED;
         goto cleanup;
     }
@@ -71,23 +115,15 @@ static tcsec_commit_result_t disk_commit(void *user, const tcsec_commit_t *chang
     if (file == NULL) goto cleanup;
     partial = strcmp(fault, "partial") == 0 || strcmp(fault, "crash-partial") == 0;
     written = fwrite(&record, partial ? sizeof(record) / 2u : sizeof(record), 1, file) == 1;
-    if (fflush(file) != 0 || fsync(fileno(file)) != 0) written = 0;
+    if (!sync_file(file)) written = 0;
     if (fclose(file) != 0) written = 0;
     if (strcmp(fault, "crash-partial") == 0 && written)
         _exit(87);
-    if (partial || !written || rename(temporary, store->path) != 0) goto cleanup;
-    result = TCSEC_COMMIT_UNCERTAIN;
-    slash = strrchr(directory, '/');
-    if (slash == NULL) goto cleanup;
-    *slash = '\0';
-    directory_fd = open(directory, O_RDONLY);
-    if (directory_fd < 0) goto cleanup;
-    written = fsync(directory_fd) == 0;
-    close(directory_fd);
-    if (strcmp(fault, "crash-after") == 0 && written)
-        _exit(88);
-    if (written && strcmp(fault, "after") != 0)
-        result = TCSEC_COMMIT_NEW;
+    if (partial || !written) goto cleanup;
+    result = publish_candidate(temporary, store->path);
+    if (result != TCSEC_COMMIT_NEW) goto cleanup;
+    if (strcmp(fault, "crash-after") == 0) _exit(88);
+    if (strcmp(fault, "after") == 0) result = TCSEC_COMMIT_UNCERTAIN;
 cleanup:
     memset(&record, 0, sizeof(record));
     memset(&candidate, 0, sizeof(candidate));
@@ -144,12 +180,15 @@ int main(int argc, char **argv) {
         else ordinary_config(&record.config, &vector);
         record.checksum = model_checksum(&record.config);
         written = fwrite(&record, sizeof(record), 1, file) == 1;
-        if (fflush(file) != 0 || fsync(fileno(file)) != 0) written = 0;
+        if (!sync_file(file)) written = 0;
         if (fclose(file) != 0) written = 0;
         memset(&record, 0, sizeof(record));
         return written ? 0 : 4;
     }
     if (strcmp(argv[3], "inspect") == 0) {
+#ifdef _WIN32
+        if (_setmode(_fileno(stdout), _O_BINARY) < 0) return 11;
+#endif
         disk_record_t record = {0};
         disk_store_t inspection = {.path = argv[2]};
         if (disk_load(&inspection, &record.config) != TCSEC_OK)

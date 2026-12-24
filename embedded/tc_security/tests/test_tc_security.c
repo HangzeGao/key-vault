@@ -1155,29 +1155,41 @@ static int test_recovery_vector(const char *path) {
     uint8_t next_frame[TCSEC_MAX_FRAME_LENGTH];
     uint8_t next_key[TCSEC_SM4_KEY_LENGTH];
     tcsec_context_t restored = {0};
+    tcsec_runtime_status_t runtime;
     size_t next_length;
     uint16_t crc;
     tcsec_status_t status;
     if (!load_vector(path, &vector) || !init_recovery(&context, &vector, &callbacks)) return 0;
+    if (tcsec_get_runtime_status(&context, &runtime) != TCSEC_OK ||
+        runtime.pending_root_present != 0u || runtime.pending_root_version != 0u ||
+        runtime.pending_transaction_id != 0u) return 0;
     status = tcsec_receive(&context, vector.protected_frame, vector.protected_frame_length,
                            output, sizeof(output), &result);
     if (status != TCSEC_ROOT_PREPARED || callbacks.last_kind != TCSEC_COMMIT_ROOT_PREPARE ||
-        callbacks.transaction_id != 0x0102030405060708ULL || inspect(&context).pending_root_present == 0u)
+        callbacks.transaction_id != UINT64_C(0x0102030405060708) ||
+        tcsec_get_runtime_status(&context, &runtime) != TCSEC_OK ||
+        runtime.pending_root_present != 1u || runtime.pending_root_version != 8u ||
+        runtime.pending_transaction_id != callbacks.transaction_id)
         return 0;
     if (tcsec_derive_ordinary_key(
             &vector.plaintext[TCSEC_ROOT_PREPARE_FIXED_LENGTH],
             vector.plaintext_length - TCSEC_ROOT_PREPARE_FIXED_LENGTH, vector.spacecraft_id,
             TCSEC_SUITE_SM4_GCM_32, (uint16_t)(vector.current_spi + 1u), vector.security_epoch + 1u,
-            inspect(&context).pending_root_version, next_key, sizeof(next_key)) != 0 ||
+            runtime.pending_root_version, next_key, sizeof(next_key)) != 0 ||
         !build_ordinary_frame(TCSEC_SUITE_SM4_GCM_32, next_key, (const uint8_t *)"ORDNRY",
                               (uint16_t)(vector.current_spi + 1u), vector.security_epoch + 1u, 1u,
                               next_test_packet, sizeof(next_test_packet), next_frame,
                               &next_length) ||
         !init_recovery_restored(&restored, &vector, &context, &callbacks))
         return 0;
+    if (tcsec_get_runtime_status(&restored, &runtime) != TCSEC_OK ||
+        runtime.pending_root_present != 1u || runtime.pending_root_version != 8u ||
+        runtime.pending_transaction_id != UINT64_C(0x0102030405060708)) return 0;
     status = tcsec_receive(&restored, next_frame, next_length, output, sizeof(output), &result);
-    if (status != TCSEC_EPOCH_PROMOTED || inspect(&restored).pending_root_present != 0u ||
-        inspect(&restored).current_root_version != inspect(&context).pending_root_version ||
+    if (status != TCSEC_EPOCH_PROMOTED ||
+        tcsec_get_runtime_status(&restored, &runtime) != TCSEC_OK ||
+        runtime.pending_root_present != 0u || runtime.pending_root_version != 0u ||
+        runtime.pending_transaction_id != 0u || runtime.root_version != 8u ||
         memcmp(output, next_test_packet, sizeof(next_test_packet)) != 0) return 0;
     cold_restart(&restored);
     memcpy(corrupted, vector.protected_frame, vector.protected_frame_length);
@@ -1204,7 +1216,9 @@ static int test_recovery_vector(const char *path) {
     status = tcsec_receive(&context, vector.protected_frame, vector.protected_frame_length,
                            output, sizeof(output), &result);
     if (status != TCSEC_PERSISTENCE_FAILED || inspect(&context).recovery_replay.seen != 0u ||
-        inspect(&context).pending_root_present != 0u) return 0;
+        tcsec_get_runtime_status(&context, &runtime) != TCSEC_OK || !runtime.reception_paused ||
+        runtime.pending_root_present != 0u || runtime.pending_root_version != 0u ||
+        runtime.pending_transaction_id != 0u) return 0;
     cold_restart(&context);
     return 1;
 }

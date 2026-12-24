@@ -22,7 +22,8 @@ int main(void) {
     if (tcsec_init(&context, &callbacks) != TCSEC_SELF_TEST_FAILED ||
         tcsec_init(&context, &callbacks) != TCSEC_SELF_TEST_FAILED ||
         tcsec_get_runtime_status(&context, &status) != TCSEC_SELF_TEST_FAILED ||
-        status.self_test != TCSEC_SELF_TEST_LOCKED ||
+        status.self_test != TCSEC_SELF_TEST_LOCKED || status.pending_root_present != 0u ||
+        status.pending_root_version != 0u || status.pending_transaction_id != 0u ||
         tcsec_reset(&context) != TCSEC_SELF_TEST_FAILED || calls != 0u)
         return 1;
     return 0;

@@ -14,13 +14,22 @@ interface documented in [docs/OPERATIONS_CLI.md](docs/OPERATIONS_CLI.md).
 
 The software downlink core encrypts exactly 880 bytes with AES-256-ECB in flight C and decrypts that data field in ground Go. See [the software downlink contract](docs/SOFTWARE_DOWNLINK.md). Full AOS framing and authenticated AES key replacement are not yet integrated.
 
+## 17H 遥控联调入口
+
+| 任务 | 先看 | 核对结果 |
+| --- | --- | --- |
+| 首装 | [根密钥首装设计](docs/TC_ROOT_KEY_COMMISSIONING_DESIGN.md) | 关测、设备绑定导入、冷启动双路确认、星上放行回执与地面发送许可。 |
+| 地面组帧 | [地面接口手册](docs/GROUND_TC_INTERFACE_MANUAL.md) · [Go 客户端](examples/tc-protect-client/main.go) | 完整明帧保护后增加 6 字节。记录发送意图，回执未知时先核对。 |
+| 星上接收 | [星务接口手册](docs/FLIGHT_INTERFACE_MANUAL.md) · [联调设计](docs/TC_FLIGHT_INTEGRATION_DESIGN.md) | 按返回码区分业务交付与管理事件，分别核对安全接收、业务入队和执行结果。 |
+
+17H 的 SCID 为 `0x017`。通用测试向量使用公开测试材料。星载 C 接口为 v1 草案，头文件与静态库须成对交付。主机回归和板卡 Smoke 的结果分开记录，生产放行还须验收实际 BSP、可信存储、防回退、掉电恢复和调试锁。
+
 ## Start here
 
 - [Access-control user manual](docs/ACCESS_CONTROL_USER_MANUAL.md)
 - [Access-control test design](docs/ACCESS_CONTROL_TEST_DESIGN.md)
 - [CCSDS link security contract](docs/CCSDS_LINK_SECURITY.md)
 - [TC ground/flight architecture](docs/TC_GROUND_FLIGHT_ARCHITECTURE.md)
-- [17H 星务遥控接入设计](docs/TC_FLIGHT_INTEGRATION_DESIGN.md)
 - [Cryptographic test design](docs/CRYPTOGRAPHIC_TEST_DESIGN.md)
 - [Software downlink data-field contract](docs/SOFTWARE_DOWNLINK.md)
 - [Mission Security Profile](examples/mission-security-profile.example.yaml)

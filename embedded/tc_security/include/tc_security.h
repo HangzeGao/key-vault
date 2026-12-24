@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define TCSEC_INTERFACE_VERSION 5u
+#define TCSEC_INTERFACE_VERSION 1u
 #define TCSEC_MAX_FRAME_LENGTH 1024u
 #define TCSEC_ROOT_KEY_LENGTH 16u
 #define TCSEC_NONCE_PREFIX_LENGTH 6u
@@ -186,6 +186,9 @@ typedef struct {
     uint32_t security_epoch;
     uint32_t root_version;
     uint8_t pending_root_present;
+    /* Both fields are zero when no authenticated Pending root is installed. */
+    uint32_t pending_root_version;
+    uint64_t pending_transaction_id;
     uint32_t current_auth_used;
     uint32_t next_auth_used;
     uint8_t reception_paused;

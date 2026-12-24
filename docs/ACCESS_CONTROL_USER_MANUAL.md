@@ -68,24 +68,11 @@ is deployment state reviewed independently from application configuration.
 
 ## 4. Call the Data plane
 
-The measurement client pins the distributed server certificate and supplies the
-Data token from its protected file. It must never use `-k` or `--insecure`:
-
-```sh
-curl --fail-with-body \
-  --cacert /etc/measurement/key-vault-server.crt \
-  -H 'Authorization: Bearer <contents-of-data.token>' \
-  -H 'Content-Type: application/json' \
-  --data @tc-protect-request.json \
-  https://192.0.2.10:8444/api/v1/tc:protect
-```
-
-The client must read the token directly from its protected file and must not
-place an expanded token in process arguments or tracing output.
-
-A compilable Go client is provided at `examples/tc-protect-client`. It reads a
-complete binary TC frame and creates a new protected-frame file without placing
-the token on the command line:
+Use the [Go client](../examples/tc-protect-client/main.go) with the distributed
+server certificate or CA and a protected token file. The client connects directly
+over TLS 1.3, rejects redirects and validates the complete input frame before
+requesting protection. Use a new output path for each request. Keep the token
+out of command arguments, environment variables and tracing output.
 
 ```sh
 go run ./examples/tc-protect-client \
@@ -96,11 +83,13 @@ go run ./examples/tc-protect-client \
   --output-file tc-protected-frame.bin
 ```
 
-Each `tc:protect` call allocates a fresh IV Counter. A link retransmission calls
-protect again with the same complete plaintext TC frame and therefore receives a
-new protected frame. The caller must preserve the TC frame sequence number;
-FARM/COP-1 or the equivalent flight receive layer owns duplicate delivery
-prevention.
+A successful command creates a new file after checking the response length,
+primary header, ordinary selector and FECF. The flight receiver verifies the tag.
+A timeout or output failure can still consume an IV. Record the transmission
+intent before handing a frame to the link. For 17H, never resend the protected
+frame. Reconcile uncertain outcomes against the command record. Once a retry
+is approved, protect the same complete plaintext frame with its original TC
+sequence number. FARM/COP-1 or the equivalent flight layer handles duplicates.
 
 ## 5. Operate locally
 

@@ -1,6 +1,6 @@
 module github.com/kvlt/key-vault
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/emmansun/gmsm v0.43.0

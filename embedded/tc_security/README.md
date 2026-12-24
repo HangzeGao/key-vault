@@ -46,6 +46,18 @@ A single context owns one replay and rotation state machine, so the flight
 software must serialize calls on that same context and must not re-enter it
 from its callbacks.
 
+## Project3_3883 联调同步
+
+在本目录维护密码模块源码、示例、板卡用例及 `tc_security.mk`。[板卡接入指南](PROJECT3_3883.md) 同步到板卡模块的 `README.md`。开发期间只修改主仓库。联调前在仓库根目录先检查差异，核对板卡侧独有改动后再同步。
+
+```sh
+python scripts/sync_project3_tc.py --check
+python scripts/sync_project3_tc.py --sync
+python scripts/sync_project3_tc.py --check
+```
+
+目标为 `project/Project3_3883/usr/src/tc_module/tc_security/`。同步只写模块文件，保留独立 Git 仓库与工程其余部分。主机门禁的 Makefile、进程测试和诊断工具仅留在主仓库。板卡使用工程自己的构建规则，拷板时只带同步后的源码，重新编译。
+
 ## ARMv7 SM4 acceleration
 
 ARMv7 targets build both the software SM4 implementation and the ARMv7/NEON

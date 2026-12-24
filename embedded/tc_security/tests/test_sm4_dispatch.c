@@ -39,14 +39,16 @@ int main(void) {
     tcsec_sm4_key_t context;
 
     neon_available = 0;
-    if (tcsec_sm4_key_init(&context, key) != 0 ||
+    if (tcsec_sm4_key_init(&context, key) != 0 || tcsec_sm4_backend_id(&context) != 0u ||
         strcmp(tcsec_sm4_backend_name(&context), "software") != 0) return 1;
     tcsec_sm4_encrypt_with_key(&context, key, output);
+    context.backend_inverse ^= 1u;
+    if (tcsec_sm4_backend_id(&context) != UINT8_MAX) return 1;
     tcsec_sm4_key_clear(&context);
     if (memcmp(output, expected, sizeof(output)) != 0 || asm_encrypt_calls != 0u) return 1;
 
     neon_available = 1;
-    if (tcsec_sm4_key_init(&context, key) != 0 ||
+    if (tcsec_sm4_key_init(&context, key) != 0 || tcsec_sm4_backend_id(&context) != 1u ||
         strcmp(tcsec_sm4_backend_name(&context), "armv7-neon") != 0) return 1;
     tcsec_sm4_encrypt_with_key(&context, key, output);
     if (output[0] != 0xa5u || asm_encrypt_calls != 1u) return 1;

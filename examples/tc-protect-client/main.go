@@ -22,14 +22,11 @@ import (
 	"time"
 
 	"github.com/kvlt/key-vault/internal/auth/access"
+	"github.com/kvlt/key-vault/internal/protocol/ccsds"
 )
 
 type protectRequest struct {
 	Frame string `json:"frame"`
-}
-
-type protectResponse struct {
-	ProtectedFrame string `json:"protected_frame"`
 }
 
 func main() {
@@ -50,11 +47,15 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("usage: tc-protect-client --addr https://HOST:PORT --ca-file CERT --token-file FILE --frame-file FILE --output-file FILE")
 	}
 	origin, err := url.Parse(*addr)
-	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || origin.Path != "" || strings.ContainsAny(*addr, "?#") {
 		return errors.New("--addr must be one HTTPS origin without credentials, path, query, or fragment")
 	}
 	if *frameFile == "" || *outputFile == "" {
 		return errors.New("--frame-file and --output-file are required")
+	}
+	// Avoid consuming an IV for a known output conflict. O_EXCL also covers races.
+	if _, err := os.Lstat(*outputFile); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("output path already exists or cannot be checked")
 	}
 	token, err := readToken(*tokenFile)
 	if err != nil {
@@ -64,9 +65,15 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	frame, err := os.ReadFile(*frameFile)
-	if err != nil || len(frame) == 0 {
-		return errors.New("read non-empty TC frame failed")
+	input, err := os.Open(*frameFile)
+	if err != nil {
+		return errors.New("open TC frame failed")
+	}
+	frame, err := io.ReadAll(io.LimitReader(input, ccsds.TCMaxFrameLength+1))
+	input.Close()
+	defer clear(frame)
+	if err != nil || ccsds.ValidatePlainTCFrame(frame) != nil {
+		return errors.New("invalid complete plaintext TC frame")
 	}
 	body, err := json.Marshal(protectRequest{Frame: base64.StdEncoding.EncodeToString(frame)})
 	if err != nil {
@@ -79,30 +86,23 @@ func run(ctx context.Context, args []string) error {
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots}
 	client := &http.Client{Timeout: 15 * time.Second, Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("protect request: %w", err)
+		return errors.New("protect request failed, check outcome before resubmitting")
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-		return fmt.Errorf("protect request returned %s", response.Status)
+		return fmt.Errorf("protect request returned HTTP %d", response.StatusCode)
 	}
-	var result protectResponse
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 2<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&result); err != nil {
-		return errors.New("invalid protect response")
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return errors.New("protect response contains trailing data")
-	}
-	protected, err := base64.StdEncoding.DecodeString(result.ProtectedFrame)
-	if err != nil || len(protected) == 0 {
-		return errors.New("invalid protected frame")
+	protected, err := decodeProtected(response.Body, frame)
+	if err != nil {
+		return err
 	}
 	file, err := os.OpenFile(*outputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -121,6 +121,39 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("close output file: %w", closeErr)
 	}
 	return nil
+}
+
+func decodeProtected(body io.Reader, plain []byte) ([]byte, error) {
+	// One 1024-byte frame encodes to at most 1368 Base64 bytes.
+	const limit = 4096
+	invalid := errors.New("invalid protect response")
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(raw) > limit {
+		return nil, invalid
+	}
+	// Require exactly one field, including its spelling and multiplicity.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, invalid
+	}
+	if tok, err := dec.Token(); err != nil || tok != "protected_frame" {
+		return nil, invalid
+	}
+	var encoded string
+	if dec.Decode(&encoded) != nil || dec.More() {
+		return nil, invalid
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, invalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	protected, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || strings.ContainsAny(encoded, "\r\n") || ccsds.ValidateTCProtectionResult(plain, protected) != nil {
+		return nil, invalid
+	}
+	return protected, nil
 }
 
 func readToken(path string) (string, error) {

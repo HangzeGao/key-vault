@@ -140,7 +140,9 @@ func TestConcurrentCommissioningCommitments(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "db.sqlite")
 	first := openTestStore(t, path)
+	defer first.Close()
 	second := openTestStore(t, path)
+	defer second.Close()
 	if err := first.EnsureTenant(ctx, "tenant", "tn"); err != nil {
 		t.Fatal(err)
 	}

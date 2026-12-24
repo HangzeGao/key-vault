@@ -119,6 +119,9 @@ func TestGroundFlightConfirmationAfterReopen(t *testing.T) {
 	}
 	dir := t.TempDir()
 	peer := filepath.Join(dir, "confirmation-peer")
+	if runtime.GOOS == "windows" {
+		peer += ".exe"
+	}
 	cRoot := filepath.Join("..", "..", "..", "embedded", "tc_security")
 	args := []string{"-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + filepath.Join(cRoot, "include"),
 		"-I" + filepath.Join(cRoot, "src"),

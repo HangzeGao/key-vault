@@ -779,6 +779,8 @@ static tcsec_status_t core_get_runtime_status(const tcsec_private_context_t *con
     status->security_epoch = context->current_epoch;
     status->root_version = context->current_root_version;
     status->pending_root_present = context->pending_root_present;
+    status->pending_root_version = context->pending_root_version;
+    status->pending_transaction_id = context->pending_transaction_id;
     status->current_auth_used = context->current_auth_used;
     status->next_auth_used = context->next_auth_used;
     status->reception_paused = context->reception_paused;
