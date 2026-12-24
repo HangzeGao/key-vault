@@ -24,14 +24,20 @@ bool tcsec_demo_install(tcsec_production_demo_t *demo,
     if (demo == NULL || demo->phase != TCSEC_DEMO_NEW || !complete_maintenance(maintenance))
         return false;
 
-    /* 服务核验授权和同一事务。中断后先核验提交锚，再决定是否续写。 */
+    /* NEW 只说明本次上电还没有启动运行实例。设备是否允许安装，要查独立首装记录。
+     * 先把设备、授权、事务号和清单摘要绑定到“装星中”，再写初始快照。
+     * 若写完快照后掉电，工装靠这条记录找到原事务，按可信锚核验已写内容。
+     * 下面任一步返回 false 时 phase 仍是 NEW，存储却可能已改变。不能据此
+     * 重新生成根、覆盖已有快照或把已服役设备的窗口和预算清零。 */
     void *user = maintenance->user_context;
     if (!maintenance->verify_install_authorization(user) ||
         !maintenance->record_installing(user) ||
         !maintenance->install_and_verify_snapshot(user))
         return false;
 
-    /* 已装星记录可能写成但确认丢失。无论返回值如何，本次上电都不能再启动。 */
+    /* 先锁住本次上电，再请求写“已装星”。即使回调返回 false，记录也可能已写成。
+     * 工装先核对原事务，确认已装星后实际断电。下次用新实例走正常加载路径，
+     * 才能验证存储中的两路根在掉电后确实可用。重载当前实例不能完成这一步。 */
     demo->phase = TCSEC_DEMO_RESTART_REQUIRED;
     return maintenance->record_installed(user);
 }
@@ -43,12 +49,17 @@ bool tcsec_demo_finish_first_boot(tcsec_production_demo_t *demo,
         !complete_maintenance(maintenance))
         return false;
 
-    /* 确认期间保持停收。两路确认、审批及持久提交必须绑定同一首装事务。 */
+    /* FIRST_BOOT 来自启动时的读回。操作员审批可能跨越多次调用，先重查持久记录，
+     * 避免上次提交已生效但应答丢失时再审批。记录变化后转 STOPPED，先查原事务。 */
     void *user = maintenance->user_context;
     if (demo->platform->read_release(demo->service) != TCSEC_DEMO_AWAITING_RELEASE) {
         demo->phase = TCSEC_DEMO_STOPPED;
         return false;
     }
+    /* Current 对应普通遥控，Recovery 对应今后的换根准备。首条普通指令成功
+     * 也验证不了 Recovery。两路分别用冷启动加载的根做双向确认，绑定同一事务，
+     * 不发送试探性业务帧。任一路失败就短路，审批回调根本不会执行。
+     * 若审批回调返回 false，先查明是否已提交，只有确认为待放行才可续办。 */
     if (!maintenance->confirm_current_after_cold_boot(user) ||
         !maintenance->confirm_recovery_after_cold_boot(user) ||
         !maintenance->approve_and_commit_release(user))
@@ -59,7 +70,8 @@ bool tcsec_demo_finish_first_boot(tcsec_production_demo_t *demo,
     if (demo->platform->read_release(demo->service) != TCSEC_DEMO_AUTHORIZED)
         return false;
 
-    /* true 只表示星上已开放。地面须验收认证回执并持久提交发送许可。 */
+    /* 发布回执是单向通知，无法从 void 返回值判断地面是否收到。地面须验收
+     * 同一事务的认证回执并持久提交发送许可。丢失时取回原回执，不重走审批。 */
     demo->phase = TCSEC_DEMO_RECEIVING;
     maintenance->publish_release_receipt(user);
     return true;

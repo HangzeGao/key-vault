@@ -44,6 +44,19 @@ BM3883Y 使用 LEON5 大端目标和 SM4 软件实现。`tc_security.mk` 不编�
 
 生产镜像使用干净构建目录、关闭 `DEBUG`。联试的 [next_disabled.c](integration/next_disabled.c) 在没有任务规则时拒绝 Next 提升，仍可验证 Current 收帧和 Recovery 准备。正式构建通过 `MISSION_POLICY=经评审的任务规则源码路径` 选择实际任务规则。首个 Next 帧通过这项业务内容检查并提交后才提升，星务收到普通明文后仍须业务去重和校验。
 
+### 首装中断时如何续办
+
+在 [首装回归](tests/tc_security_commissioning_demo_test.c) 中同时观察 `fixture.stage`、`fixture.released` 和运行实例的 `phase`。前两项模拟掉电后仍可核验的记录，最后一项只管本次上电。实机从受保护存储恢复记录，不能从新实例的零值推断设备从未装星。
+
+| 现象 | 先查什么 | 如何继续 |
+| --- | --- | --- |
+| `install` 返回 `false`，阶段仍为 `NEW` | 授权是否通过，是否已记录“装星中”，提交锚是否已经指向完整快照 | 核对设备、清单和原首装事务，再确定从哪一步续办。不得直接覆盖快照。 |
+| `install` 返回 `false`，阶段为 `RESTART_REQUIRED` | “已装星”是否已经写成，仅确认丢失 | 先核验原事务。确认已装星后实际断电，用新实例启动。 |
+| 启动成功，阶段为 `FIRST_BOOT` | 冷启动证据、Current 和 Recovery 两路双向确认、同一事务的审批 | 确认期间停收。只有仍待放行才可续办。普通业务帧不能验证 Recovery。 |
+| 放行写入后读回失败，阶段为 `STOPPED` | 已提交的放行记录和锚是否可信 | 核验后重载，确认阶段变为 `RECEIVING`。回执由维护服务取回，重载不会再次审批或自动补发回执。 |
+
+表中 `install` 指 `tcsec_demo_install()`，阶段名省略 `TCSEC_DEMO_` 前缀。实机地面须验收认证回执并持久提交发送许可，之后才能发首帧。
+
 ### 收帧到入队
 
 1. 星务组好一帧完整 CCSDS TC 密帧，将缓冲区和实际长度交给 `tcsec_demo_on_tc_frame()`。运行 Demo 调用 `tcsec_receive()`，由库选择 Current、Next 或 Recovery。
@@ -209,7 +222,17 @@ flowchart TD
 
 Next 的 SPI 是 Current SPI 加 1 后按 16 位回绕，代次是 Current 代次加 1。Recovery 准备阶段保存 Pending 和 Recovery 窗口，首次准备新根时重置 Next 预算。提升确认后，新的 Current 承接首帧的重放窗口和已用 Next 预算。Recovery 继续使用独立关联。
 
-例如，当前业务根版本为 7，Recovery 准备版本 8 后，遥测为 `root_version = 7`、`pending_root_version = 8`。确认事务后发送合法 Next 帧，提升完成时 `root_version = 8`，两项 Pending 详情归零。
+### 对照一次轮换写存储回调
+
+在 [正常用例](tests/tc_security_normal_case.c) 给 `flight_commit_state` 设断点，跟进 [RAM 存储示例](tests/tc_security_test_store.c)。从首次换根准备开始，按顺序观察以下三次提交。生产存储服务须逐次确认落盘。
+
+| `change->kind`（省略 `TCSEC_COMMIT_`） | 回调参数指向谁 | 返回成功后应看到什么 |
+| --- | --- | --- |
+| `ROOT_PREPARE` | `spi=0x7002` 是 Recovery。旧 Current 的代次为 8、根版本为 7。目标参数看 `root_prepare`。 | Current 仍为 `0x2001`。保存 Pending 根 8、事务 `0x0102030405060708` 和 Recovery 窗口。没有业务明文。 |
+| `AUTH_BUDGET` | `spi=0x2002`、代次 9、根版本 8 指向 Next。 | `next_auth_used` 从 0 到 2。此时还没验证标签，不能切换根或移动窗口。 |
+| `EPOCH_PROMOTION` | 同一 Next，`root_prepare` 为空。新根取自已提交的 Pending。 | Current 变为 `0x2002`、代次 9、根版本 8。继承首帧窗口和 2 次预留，清除 Pending，未来 Next 预算从 0 开始。 |
+
+**同根轮换**跳过首行，后两行目标根版本都为 7。**换根准备回执丢失**时先核对 Pending。若同一事务用新 Recovery 计数续办，更新 Recovery 窗口并保留 Next 已用预算。**Next 被任务规则拒绝**时只完成预算提交。对照 [轮换用例](tests/tc_security_rotation_cases.c) 的两种策略构建，分别检查拒绝后保留 Pending 和提升后清除 Pending。
 
 ## 5. 运行状态
 

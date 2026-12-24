@@ -93,6 +93,10 @@ func run(ctx context.Context, options provisionOptions) error {
 	if !ok || app.AccessVerifier.TenantID() != profile.TenantID {
 		return errors.New("deployment provider or tenant mismatch")
 	}
+	// Read the hardware anchor before deciding whether an import is still allowed.
+	// After a power loss SQLite may already contain this transaction. An unwritten
+	// anchor permits revalidating that candidate against the authorized package.
+	// A written anchor requires the original matching record, even on a retry.
 	anchor, err := tpm.ReadCommissioningAnchor(ctx, request.anchor)
 	if err != nil {
 		return errors.New("registered installation anchor is unavailable")
@@ -112,6 +116,9 @@ func run(ctx context.Context, options provisionOptions) error {
 	if err != nil {
 		return errors.New("cannot stage installation or existing installation conflicts")
 	}
+	// SQLite has committed. If the TPM response is lost, preserve both stores
+	// and resume the same transaction. Even a confirmed anchor leaves TC locked
+	// until cold-boot key confirmation and the flight release receipt are verified.
 	if err := tpm.CommitCommissioningAnchor(ctx, request.anchor, commitment); err != nil {
 		return errors.New("staged installation anchor not confirmed")
 	}

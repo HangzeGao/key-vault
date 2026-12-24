@@ -58,7 +58,14 @@ static tcsec_status_t flight_load_state(void *user, tcsec_config_t *out)
     return status;
 }
 
-/* change 及其 root_prepare 为本次调用的只读对象。BSP 在同一事务内
+/* 对照 tests/tc_security_rotation_cases.c 跟踪两种帧。一次收帧可能多次进入此回调。
+ * 换根准备帧只走 ROOT_PREPARE。change->spi 指向 Recovery，current_epoch 和
+ * root_version 仍描述旧 Current，目标 SPI、代次和根版本在 root_prepare 中。
+ * Next 普通帧先走 AUTH_BUDGET，认证和任务规则都通过后才走 EPOCH_PROMOTION。
+ * 这两次的 spi、current_epoch 和 root_version 都描述目标关联。即便目标代次
+ * 已出现在预算回调中，也只能记账。提前换掉 Current 会让一帧被拒的指令触发切换。
+ *
+ * change 及其 root_prepare 为本次调用的只读对象。BSP 在同一事务内
  * 核对当前可信状态、写全量候选并读回，原子发布锚后才可报告成功。
  * TCSEC_COMMIT_NEW 表示提交已确认。TCSEC_COMMIT_ALREADY_APPLIED 只用于
  * 提升和换根准备，要求已包含本次全部变化。未写成返回 TCSEC_COMMIT_PERSISTENCE_FAILED，
@@ -78,9 +85,10 @@ static tcsec_commit_result_t flight_commit_state(void *user, const tcsec_commit_
         /* Current 认证通过后保存重放窗口。提交确认后才能交付明文。 */
         return demo->platform->save_replay(demo->service, change);
     case TCSEC_COMMIT_EPOCH_PROMOTION:
-        /* Next 认证和任务规则通过后一次提交新 Current，继承 Next 预算及本帧窗口。
-         * 有 Pending 时同时启用新根并清除 Pending。常规轮换沿用现有根。
-         * 未来 Next 的预算归零。任务规则拒绝时仅保留先前预留的验证额度。 */
+        /* 新 Current 接管本帧窗口和 Next 的累计预算。例如一次预留后被拒，
+         * 另一次预留后提升，迁入的已用次数是 4。只将未来 Next 的预算清零。
+         * 同根轮换保留业务根。换根时从可信快照取 Pending 根，与提升一起提交
+         * 并清除 Pending。此处没有 root_prepare 指针，不能依赖上一次收帧的内存。 */
         return demo->platform->save_promotion(demo->service, change);
     case TCSEC_COMMIT_ROOT_PREPARE:
         /* Pending 与 Recovery 重放窗口一起保存，Current 继续生效。
@@ -175,7 +183,10 @@ tcsec_status_t tcsec_demo_on_tc_frame(tcsec_production_demo_t *demo,
             demo->platform->report_tc_event(demo->service, status, result);
         demo->platform->check_command(demo->service, demo->plaintext, result->plaintext_length);
     } else if (status == TCSEC_ROOT_PREPARED || status == TCSEC_ROOT_ALREADY_PREPARED) {
-        /* 首次准备和幂等确认都只上报管理事件，plaintext_length 为 0。 */
+        /* 两种准备结果都没有业务明文。result->spi 是 Recovery SPI。
+         * 需要确认具体事务时，在本次调用结束后、下一帧之前串行读取运行状态，
+         * 核对未停收，再将 Pending 版本和完整事务号交给任务管理遥测。
+         * 若先处理了提升帧，两项已清零，不能再从当前状态还原准备回执。 */
         demo->platform->report_tc_event(demo->service, status, result);
     } else if (status == TCSEC_PERSISTENCE_FAILED ||
                status == TCSEC_STORAGE_COMMIT_UNCERTAIN ||

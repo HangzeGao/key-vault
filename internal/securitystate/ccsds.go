@@ -251,6 +251,9 @@ func (s *Store) ReadFlightSecurityStatus(ctx context.Context, tenantID string) (
 	return &status, nil
 }
 
+// MarkTCRotationPrepared records the ground binding while constructing a Recovery
+// frame, before it reaches the link. Operations must separately match the flight
+// Pending version and transaction ID before authorizing a change of root.
 func (s *Store) MarkTCRotationPrepared(ctx context.Context, tenantID string, state ccsds.TCRotationState) error {
 	if state.Phase != ccsds.TCRotationPrepared || state.TransactionID == 0 ||
 		state.NextSPI != ccsds.NextSPI(state.CurrentSPI) || state.NextRootVersion < state.CurrentRootVersion {
@@ -284,6 +287,9 @@ func (s *Store) MarkTCRotationPrepared(ctx context.Context, tenantID string, sta
 	return wrap("commit TC rotation prepare", tx.Commit())
 }
 
+// MarkTCRotationFrameProduced advances SWITCHING to ACTIVE on local frame
+// production. The response can still be lost. Check flight SPI, epoch and root
+// version for promotion, and the command record separately for execution.
 func (s *Store) MarkTCRotationFrameProduced(ctx context.Context, tenantID, associationID string) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE tc_rotation_states SET phase='ACTIVE',updated_at=? WHERE tenant_id=? AND phase='SWITCHING'
 		AND EXISTS(SELECT 1 FROM security_associations sa WHERE sa.id=? AND sa.tenant_id=tc_rotation_states.tenant_id
@@ -331,6 +337,11 @@ func (s *Store) PromoteNextTC(ctx context.Context, tenantID string) error {
 	parsedTransactionID, parseErr := strconv.ParseUint(transactionID, 10, 64)
 	prepared := err == nil && parseErr == nil && parsedTransactionID != 0 && rotationPhase == string(ccsds.TCRotationPrepared) &&
 		rotationCurrentSPI == current.SPI && rotationNextSPI == next.SPI && rotationCurrentVersion == current.KeyVersion && rotationNextVersion == next.KeyVersion
+	// Same-root rotation needs no Recovery frame. The receiver can already
+	// derive Next from Current's root and the next SPI and epoch. A Pending
+	// root changes that derivation, so the routine path requires its absence.
+	// For a change of root the local PREPARED record checked above binds the
+	// two associations. Flight confirmation is handled by the operator workflow.
 	routine := next.KeyVersion == current.KeyVersion && next.KeyID == current.KeyID
 	if routine {
 		var observed int

@@ -105,6 +105,22 @@ HTTPS without a pinned certificate, and TLS below 1.3. The status snapshot shows
 aggregate source-IP, token, plane and rate-limit rejection counters without
 persisting attacker-controlled events.
 
+### Check before enabling TC transmission
+
+Use [section 5 of the ground TC manual](GROUND_TC_INTERFACE_MANUAL.md) for
+the approval sequence. The Ops token grants read access to diagnostics.
+It cannot authorize installation or a key change.
+
+| Observation | What to check next |
+| --- | --- |
+| `ccsds-provision` reports `INSTALLED_LOCKED` | Keep transmission closed. Verify both roots after cold boot, obtain the authenticated flight release receipt and confirm the ground send permit was committed. |
+| A new root is `PREPARED` on the ground | Match the pending root version and transaction ID from the flight management event before activation. The status report alone carries only the Pending flag. |
+| `SWITCHING` or `ACTIVE` | Compare the latest flight SPI, epoch and root version with the ground Current association before another rotation. Check command execution separately. |
+
+For routine working-key rotation under the same root, verify that flight has
+no pending root and has budget for Next. This path needs no Recovery frame.
+Rotating the access token below does not change any TC key or counter.
+
 ## 6. Rotate a token
 
 There is no online issuer, grace state or dual-token window. In an approved
